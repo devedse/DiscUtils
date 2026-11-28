@@ -13,8 +13,8 @@
     <Company>LTR Data</Company>
     <Authors>Kenneth Bell;LordMike;Olof Lagerkvist</Authors>
     <OutputPath>..\$(Configuration)</OutputPath>
-    <FileVersion>1.0.111</FileVersion>
-    <Version>1.0.111</Version>
+    <FileVersion>1.0.112</FileVersion>
+    <Version>1.0.112</Version>
 
 	<GenerateDocumentationFile>true</GenerateDocumentationFile>
 
