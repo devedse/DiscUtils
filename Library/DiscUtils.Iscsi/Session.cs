@@ -65,7 +65,9 @@ public sealed class Session : IDisposable
         MaxConnections = 1;
         InitialR2T = true;
         ImmediateData = true;
-        MaxBurstLength = 262144;
+        // Proposed: the result is the smaller of this and the target's value (RFC 7143 13.13). A larger burst lets a
+        // big write be sent after a single R2T instead of one R2T (a round trip) per 256 KB.
+        MaxBurstLength = 8 << 20;
         FirstBurstLength = 65536;
         DefaultTime2Wait = 0;
         DefaultTime2Retain = 60;
