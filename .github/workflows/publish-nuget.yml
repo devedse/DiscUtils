@@ -36,5 +36,5 @@ jobs:
         user: Devedse # nuget.org profile name, not the e-mail address
 
     - name: NuGet push
-      run: dotnet nuget push *.nupkg --skip-duplicate -k ${{ steps.login.outputs.NUGET_API_KEY }} -s https://api.nuget.org/v3/index.json
+      run: dotnet nuget push *.nupkg --skip-duplicate --timeout 900 -k ${{ steps.login.outputs.NUGET_API_KEY }} -s https://api.nuget.org/v3/index.json
       working-directory: ${{ github.workspace }}/build
