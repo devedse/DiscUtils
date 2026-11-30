@@ -367,7 +367,10 @@ internal sealed class Connection : IDisposable
                                 numRead += resp.ReadData.Length;
                             }
 
-                            isFinal = resp.Header.FinalPdu;
+                            // F only ends a sequence (at most MaxBurstLength bytes): a longer read has more of them.
+                            // The command is done at the Data-In that carries the status (S bit, RFC 7143 11.7.3), or
+                            // at the SCSI Response the target sends after the last one.
+                            isFinal = resp.StatusPresent;
 
                             expectedDataSN++;
                         }
@@ -507,7 +510,10 @@ internal sealed class Connection : IDisposable
                                 numRead += resp.ReadData.Length;
                             }
 
-                            isFinal = resp.Header.FinalPdu;
+                            // F only ends a sequence (at most MaxBurstLength bytes): a longer read has more of them.
+                            // The command is done at the Data-In that carries the status (S bit, RFC 7143 11.7.3), or
+                            // at the SCSI Response the target sends after the last one.
+                            isFinal = resp.StatusPresent;
                         }
                     }
 
