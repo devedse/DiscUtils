@@ -12,7 +12,7 @@ The core storage implementations are written in C#. Particular codec dependencie
 
 This fork focuses on modernizing and optimizing the codebase, improving cross-platform compatibility and making use of current .NET APIs. This includes `Span<T>` and memory-oriented APIs, asynchronous operations in many I/O paths, allocation reductions and lazy enumeration APIs. Some APIs intentionally differ from older DiscUtils releases; see the [migration guide](https://github.com/LTRData/DiscUtils/wiki/Migration-from-DiscUtils-to-LTRData.DiscUtils).
 
-Most library projects currently target .NET Framework 4.6 and 4.8, .NET Standard 2.0 and 2.1, and .NET 8, 9 and 10. Targets are maintained in [Library/Directory.Build.props](Library/Directory.Build.props); integrations and utilities can use a subset. A compatible target framework does not remove platform requirements of native dependencies or utilities.
+Most library projects currently target .NET Framework 4.6 and 4.8, .NET Standard 2.0 and 2.1, and .NET 8, 9, 10 and 11. Targets are maintained in [Library/Directory.Build.props](Library/Directory.Build.props); integrations and utilities can use a subset. A compatible target framework does not remove platform requirements of native dependencies or utilities.
 
 ## Packages
 
@@ -56,6 +56,8 @@ Filesystem constructors normally expect a stream beginning at the filesystem, su
 | [HFS+](Library/DiscUtils.HfsPlus/README.md) | Yes | No | No | Unix metadata and allocation extents; not APFS |
 | [ISO 9660 / Joliet](Library/DiscUtils.Iso9660/README.md) | Yes | Yes | No | CDReader also supports Rock Ridge; CDBuilder builds new images, including bootable-image scenarios |
 | [NTFS](Library/DiscUtils.Ntfs/README.md) | Yes | Yes | Yes | Alternate data streams, security metadata and guarded `$LogFile` journal recovery |
+| [ReFS 3.x](Library/DiscUtils.ReFs/README.md) | Yes (experimental) | No | No | Alternate data streams, Windows metadata, extended attributes, LZ4/Zstandard compression, checksum verification and opt-in in-memory log replay; used and available space from the mounted checkpoint, excluding the Windows runtime reserve adjustment |
+| [Data Deduplication](Library/DiscUtils.DeduplicationRole/README.md) (Windows Server role) | Yes | No | No | Reads files optimized by Data Deduplication from their chunk store; NTFS and ReFS use it transparently when such a file is opened (`DedupFileSystemReader` requires access to reparse data, the stored stream and the volume’s chunk store for explicit reconstruction); LZNT1/XPRESS chunk compression, hash verification |
 | [SquashFS](Library/DiscUtils.SquashFs/README.md) | Yes | Yes | No | Separate reader and builder; zlib included, other codecs require callbacks |
 | [UDF](Library/DiscUtils.Udf/README.md) | Yes | UDF 2.01 | No | Virtual image builder; size/used/free-space reader properties are not implemented |
 | [XFS](Library/DiscUtils.Xfs/README.md) | Yes | No | No | Unix metadata and allocation extents |
@@ -117,7 +119,7 @@ These APIs operate on stored data and do not require mounting the hive in the li
 
 | Format | Read | Create | Modify | Notes |
 | --- | :---: | :---: | :---: | --- |
-| [Registry hives](Library/DiscUtils.Registry/README.md) | Yes | Yes | Yes | Keys/values and pending changes from supported Registry transaction logs |
+| [Registry hives](Library/DiscUtils.Registry/README.md) | Yes | Yes | Yes | Key/value edits require consistent bin locations. Supports pending changes from Registry transaction logs |
 | [Boot Configuration Data](Library/DiscUtils.BootConfig/README.md) | Yes | Yes | Yes | BCD objects/elements using the Registry hive implementation |
 
 ## Integrations
@@ -133,7 +135,7 @@ The mounted view is constrained by the underlying filesystem, backing-stream acc
 
 ## Utilities
 
-[Utilities](Utilities) contains applications for image creation, conversion, extraction, inspection and diagnostics. They may have additional platform requirements beyond the libraries.
+[Utilities](Utilities) contains applications for image creation, conversion, extraction, inspection and diagnostics. The existing command-line utilities remain supported. `DiscUtilsCli` is an experimental tool for exercising the ReFS and Windows Data Deduplication readers and exploring a possible unified CLI. Its commands, output and platform support may change. It is not intended for production use. Library qualification is independent of this experiment.
 
 | Utility | Purpose | Requirements / scope |
 | --- | --- | --- |
@@ -142,6 +144,7 @@ The mounted view is constrained by the underlying filesystem, backing-stream acc
 | [DiskDump](Utilities/DiskDump) | Inspect disks, partitioning and detected filesystems | Depends on the selected format and transport |
 | [FileExtract](Utilities/FileExtract) | Extract files from supported disk/filesystem images | Depends on the selected format and transport |
 | [ISOCreate](Utilities/ISOCreate) | Build an ISO or UDF image from source files | ISO 9660 by default; `-udf` selects UDF 2.01 |
+| [DiscUtilsCli](Utilities/DiscUtilsCli/README.md) (experimental) | List, inspect, read and extract files, or browse an image interactively | Reads source images; extraction writes to a host directory. Targets .NET Framework 4.8, .NET 10 and .NET 11. Windows devices (`\\.\PhysicalDriveN`, `\\.\X:`) need administrator rights; `validate`, `log` and redo-log stepping are ReFS only |
 
 The source tree contains further tools, including BCD, NTFS, VHD and VHDX diagnostics. Consult each utility's help for arguments and restrictions.
 
@@ -250,7 +253,60 @@ using var writer = new StreamWriter(file);
 writer.WriteLine("Hello World!");
 ```
 
+## Building NuGet release artifacts
+
+NuGet package production is initiated by pushing a `publish/*` tag on a commit
+that belongs to the default branch, `LTRData.DiscUtils-initial`. For example,
+after reviewing and merging a change to that branch:
+
+```sh
+git switch LTRData.DiscUtils-initial
+git pull --ff-only
+git tag -a publish/1.0.89 -m "Prepare DiscUtils 1.0.89 packages"
+git push origin publish/1.0.89
+```
+
+The [release packaging workflow](.github/workflows/publish-nuget.yml)
+builds all projects using .NET 11 SDK tooling on Windows Server 2025,
+tests the `net11.0` target, verifies local package READMEs and creates a
+complete inventory of `.nupkg` and `.snupkg` files with SHA-256 hashes.
+The generated GitHub Actions artifact is named `nuget-unsigned` and is
+retained for 30 days. Pull requests that modify the packaging workflow
+or package settings also validate the build and inventory.
+
+The tag determines **when** to prepare packages, not their NuGet version.
+The version remains defined by `FileVersion` in
+[Directory.Build.props](Directory.Build.props) and inherited by all
+packable library and integration projects. The release inventory checks
+that each package and symbol package has that version and that no
+expected package is missing. The `nuget-release-manifest.json` file records
+the source commit, tag/ref, package IDs, versions, sizes and unsigned SHA-256
+hashes for subsequent local verification.
+
+**This workflow intentionally does not upload packages to NuGet.org.**
+NuGet.org requires an author signature using the company's registered
+hardware-protected EV certificate. The GitHub artifacts are therefore
+unsigned inputs for review and offline signing on the trusted Windows
+machine. After signing, separately verify the signed packages and stage
+them for an explicitly authorized publication operation. The author
+signing key must never be uploaded to GitHub. No `NUGET_KEY` secret or
+NuGet.org API key is used by the build workflow.
+
+Download the artifact for the selected release run with GitHub CLI:
+
+```sh
+gh run download RUN_ID --repo LTRData/DiscUtils --name nuget-unsigned --dir unsigned
+```
+
+Do not publish the unsigned packages: their hashes will change during
+author signing, so the build manifest is for identifying the reviewed
+**inputs**; a future signing/publishing workflow must independently
+validate and record the signed outputs. The complete signed-asset
+staging and OIDC upload workflow is intentionally outside this change.
+
 ## Repository layout and documentation
+
+Contributors implementing new filesystems or virtual disk formats should read the [implementation guidelines](IMPLEMENTATION_GUIDELINES.md) before starting. They cover the shared architecture, standard interfaces, format registration, compatibility and testing expectations for both human and AI-assisted contributions.
 
 | Directory | Contents |
 | --- | --- |
@@ -270,3 +326,10 @@ To check NuGet documentation after a Release build or pack, run:
 ```
 
 The check verifies that every library/integration package declares and contains its local README and matches its project description. Pass `-PackageDirectory` if packages are written outside the repository. The same check runs in CI after the Release build.
+
+## Developer documentation
+
+- [Build and test instructions](BUILD.md)
+- [Architecture](ARCHITECTURE.md)
+- [Contributing](CONTRIBUTING.md)
+- [AI coding agent instructions](AGENTS.md)

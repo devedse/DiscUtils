@@ -68,8 +68,26 @@ internal class Directory : File
 
     public void UpdateEntry(DirectoryEntry entry)
     {
+        State.ThrowIfFaulted();
         Index[entry.Details] = entry.Reference;
         UpdateRecordInMft();
+    }
+
+    /// <summary>
+    /// Refreshes the duplicated file information of an entry that is still present.
+    /// </summary>
+    /// <param name="entry">The entry, as it was when the file was opened.</param>
+    /// <remarks>The name may have been renamed, removed or given to another file since. Such an
+    /// entry is left alone: it must not be added again or redirected.</remarks>
+    internal void RefreshEntry(DirectoryEntry entry)
+    {
+        State.ThrowIfFaulted();
+        if (GetEntryByName(entry.Details.FileName) is { } current && current.Reference == entry.Reference &&
+            current.Details.FileNameNamespace == entry.Details.FileNameNamespace &&
+            string.Equals(current.Details.FileName, entry.Details.FileName, StringComparison.Ordinal))
+        {
+            UpdateEntry(entry);
+        }
     }
 
     public override void Dump(TextWriter writer, string indent)
@@ -137,7 +155,7 @@ internal class Directory : File
         return new DirectoryEntry(this, entry.Value, entry.Key);
     }
 
-    internal DirectoryEntry AddEntry(File file, string name, FileNameNamespace nameNamespace)
+    internal static void ValidateFileName(string name)
     {
         if (name.Length > 255)
         {
@@ -148,11 +166,23 @@ internal class Directory : File
         {
             throw new IOException($@"Invalid file name, contains '\0' or '/': {name}");
         }
+    }
 
+    internal DirectoryEntry AddEntry(File file, string name, FileNameNamespace nameNamespace)
+    {
+        State.ThrowIfFaulted();
+        ValidateFileName(name);
         var newNameRecord = file.GetFileNameRecord(null, true);
         newNameRecord.FileNameNamespace = nameNamespace;
         newNameRecord.FileName = name;
         newNameRecord.ParentDirectory = MftReference;
+
+        // Assigning through the index replaces a matching key, which would redirect another
+        // name to this file and leave its $FILE_NAME attribute without an index entry.
+        if (Index.ContainsKey(newNameRecord))
+        {
+            throw new IOException($"The directory already contains an entry named '{name}'");
+        }
 
         var nameStream = file.CreateStream(AttributeType.FileName, null);
         nameStream.SetContent(newNameRecord);
@@ -170,6 +200,7 @@ internal class Directory : File
 
     internal void RemoveEntry(DirectoryEntry dirEntry)
     {
+        State.ThrowIfFaulted();
         var file = _context.GetFileByRef(dirEntry.Reference)
             ?? throw new FileNotFoundException($"Cannot find file '{dirEntry.SearchName}', {dirEntry.Reference}");
 

@@ -57,11 +57,14 @@ internal class Index : IDisposable
         var stream = _file.GetStream(AttributeType.IndexRoot, _name)
             ?? throw new FileNotFoundException($"Missing stream '{_name}' in file {file.MftReference.MftIndex} ('{file.BestName}')", $"{file.BestName}:{name}");
 
-        _root = stream.GetContent<IndexRoot>();
-        _comparer = _root.GetCollator(upCase);
+        _root = new IndexRoot();
 
-        using (var s = _file.OpenStream(AttributeType.IndexRoot, _name, FileAccess.Read))
+        using (var s = stream.Open(FileAccess.Read))
         {
+            if (s.Length < IndexRoot.HeaderOffset + IndexHeader.Size || s.Length > bpb.MftRecordSize)
+            {
+                throw new InvalidDataException("Index root exceeds its resident FILE record");
+            }
             byte[] allocated = null;
 
             var buffer = s.Length <= 1024
@@ -71,6 +74,13 @@ internal class Index : IDisposable
             try
             {
                 s.ReadExactly(buffer);
+                _root.ReadFrom(buffer);
+                if (!IndexRoot.IsSupportedBlockSize(IndexBufferSize) ||
+                    _root.RawClustersPerIndexRecord != IndexRoot.GetUnitsPerBlock(bpb.BytesPerCluster, (int)IndexBufferSize))
+                {
+                    throw new InvalidDataException("Invalid index allocation block geometry");
+                }
+                _comparer = _root.GetCollator(upCase);
 
                 _rootNode = new IndexNode(WriteRootNodeToDisk, 0, this, true, buffer[IndexRoot.HeaderOffset..]);
 
@@ -95,7 +105,7 @@ internal class Index : IDisposable
         if (_file.StreamExists(AttributeType.Bitmap, _name))
         {
             _indexBitmap = new Bitmap(_file.OpenStream(AttributeType.Bitmap, _name, FileAccess.ReadWrite),
-                long.MaxValue);
+                long.MaxValue, _file.State);
         }
     }
 
@@ -116,7 +126,7 @@ internal class Index : IDisposable
             AttributeType = (uint)attrType,
             CollationRule = collationRule,
             IndexAllocationSize = (uint)bpb.IndexBufferSize,
-            RawClustersPerIndexRecord = bpb.RawIndexBufferSize
+            RawClustersPerIndexRecord = IndexRoot.GetUnitsPerBlock(bpb.BytesPerCluster, bpb.IndexBufferSize)
         };
 
         _comparer = _root.GetCollator(upCase);
@@ -144,9 +154,11 @@ internal class Index : IDisposable
     {
         get
         {
+            _file.State.ThrowIfFaulted();
             foreach (var entry in Enumerate(_rootNode))
             {
                 yield return new KeyValuePair<byte[], byte[]>(entry.KeyBuffer, entry.DataBuffer);
+                _file.State.ThrowIfFaulted();
             }
         }
     }
@@ -169,6 +181,7 @@ internal class Index : IDisposable
 
         set
         {
+            _file.State.ThrowIfFaulted();
             _rootNode.TotalSpaceAvailable = _rootNode.CalcSize() +
                                             _file.MftRecordFreeSpace(AttributeType.IndexRoot, _name);
             if (_rootNode.TryFindEntry(key, out var oldEntry, out var node))
@@ -184,6 +197,17 @@ internal class Index : IDisposable
 
     public void Dispose()
     {
+        if (_file.State.IsFaulted)
+        {
+            var release = new NtfsResourceRelease(_file.State);
+            release.Close(AllocationStream);
+            AllocationStream = null;
+            release.Close(_indexBitmap);
+            _indexBitmap = null;
+            _blockCache.Clear();
+            release.ThrowIfFailed();
+            return;
+        }
         if (_indexBitmap != null)
         {
             _indexBitmap.Dispose();
@@ -201,6 +225,7 @@ internal class Index : IDisposable
 
     public IEnumerable<KeyValuePair<byte[], byte[]>> FindAll(IComparable<byte[]> query, bool validate = false)
     {
+        _file.State.ThrowIfFaulted();
         if (validate && (!IsFileIndex || _root.AttributeType != (uint)AttributeType.FileName ||
             _root.CollationRule != AttributeCollationRule.Filename || _root.IndexAllocationSize != _bpb.IndexBufferSize ||
             _root.RawClustersPerIndexRecord == 0))
@@ -211,6 +236,7 @@ internal class Index : IDisposable
         foreach (var entry in FindAllIn(query, _rootNode, validate, depth: 0))
         {
             yield return new KeyValuePair<byte[], byte[]>(entry.KeyBuffer, entry.DataBuffer);
+            _file.State.ThrowIfFaulted();
         }
     }
 
@@ -221,6 +247,7 @@ internal class Index : IDisposable
 
     public bool Remove(byte[] key)
     {
+        _file.State.ThrowIfFaulted();
         _rootNode.TotalSpaceAvailable = _rootNode.CalcSize() +
                                         _file.MftRecordFreeSpace(AttributeType.IndexRoot, _name);
 
@@ -235,6 +262,7 @@ internal class Index : IDisposable
 
     public bool TryGetValue(byte[] key, out byte[] value)
     {
+        _file.State.ThrowIfFaulted();
 
         if (_rootNode.TryFindEntry(key, out var entry, out var node))
         {
@@ -313,27 +341,12 @@ internal class Index : IDisposable
 
     internal long IndexBlockVcnToPosition(long vcn)
     {
-        if (vcn % _root.RawClustersPerIndexRecord != 0)
-        {
-            throw new NotSupportedException($"Unexpected vcn (not a multiple of clusters-per-index-record): vcn={vcn} rcpir={_root.RawClustersPerIndexRecord}");
-        }
-
-        if (_bpb.BytesPerCluster <= _root.IndexAllocationSize)
-        {
-            return vcn * _bpb.BytesPerCluster;
-        }
-
-        if (_root.RawClustersPerIndexRecord != 8)
-        {
-            throw new NotSupportedException(
-                $"Unexpected RawClustersPerIndexRecord (multiple index blocks per cluster): {_root.RawClustersPerIndexRecord}");
-        }
-
-        return vcn / _root.RawClustersPerIndexRecord * _root.IndexAllocationSize;
+        return checked(_root.GetBlockIndex(vcn) * IndexBufferSize);
     }
 
     internal bool ShrinkRoot()
     {
+        _file.State.ThrowIfFaulted();
         if (_rootNode.Depose())
         {
             WriteRootNodeToDisk();
@@ -345,8 +358,35 @@ internal class Index : IDisposable
         return false;
     }
 
+    // A valid tree is a few levels deep. A child pointer that leads back to an ancestor never ends.
+    internal const int MaximumDepth = 64;
+
+    private int _depth;
+
+    /// <summary>Counts one more level of recursion into the tree, to be undone with <see cref="LeaveNode"/>.</summary>
+    internal void EnterNode()
+    {
+        if (_depth >= MaximumDepth)
+        {
+            throw new InvalidDataException("Corrupt index, the tree is too deep or loops back on itself");
+        }
+
+        _depth++;
+    }
+
+    internal void LeaveNode() => _depth--;
+
+    private static void CheckDepth(int depth)
+    {
+        if (depth >= MaximumDepth)
+        {
+            throw new InvalidDataException("Corrupt index, the tree is too deep or loops back on itself");
+        }
+    }
+
     internal IndexBlock GetSubBlock(IndexEntry parentEntry)
     {
+        ValidateLookupChild(parentEntry.ChildrenVirtualCluster);
         var block = _blockCache[parentEntry.ChildrenVirtualCluster];
         if (block == null)
         {
@@ -359,6 +399,7 @@ internal class Index : IDisposable
 
     internal IndexBlock AllocateBlock(IndexEntry parentEntry)
     {
+        _file.State.ThrowIfFaulted();
         if (AllocationStream == null)
         {
             _file.CreateStream(AttributeType.IndexAllocation, _name);
@@ -369,14 +410,12 @@ internal class Index : IDisposable
         {
             _file.CreateStream(AttributeType.Bitmap, _name);
             _indexBitmap = new Bitmap(_file.OpenStream(AttributeType.Bitmap, _name, FileAccess.ReadWrite),
-                long.MaxValue);
+                long.MaxValue, _file.State);
         }
 
         var idx = _indexBitmap.AllocateFirstAvailable(0);
 
-        parentEntry.ChildrenVirtualCluster = idx *
-                                             MathUtilities.Ceil(_bpb.IndexBufferSize,
-                                                 _bpb.SectorsPerCluster * _bpb.BytesPerSector);
+        parentEntry.ChildrenVirtualCluster = checked(idx * _root.RawClustersPerIndexRecord);
         parentEntry.Flags |= IndexEntryFlags.Node;
 
         var block = IndexBlock.Initialize(this, false, parentEntry, _bpb);
@@ -386,7 +425,8 @@ internal class Index : IDisposable
 
     internal void FreeBlock(long vcn)
     {
-        var idx = vcn / MathUtilities.Ceil(_bpb.IndexBufferSize, _bpb.SectorsPerCluster * _bpb.BytesPerSector);
+        _file.State.ThrowIfFaulted();
+        var idx = _root.GetBlockIndex(vcn);
         _indexBitmap.MarkAbsent(idx);
         _blockCache.Remove(vcn);
     }
@@ -398,17 +438,20 @@ internal class Index : IDisposable
 
     internal void Dump(TextWriter writer, string prefix)
     {
-        NodeAsString(writer, prefix, _rootNode, "R");
+        NodeAsString(writer, prefix, _rootNode, "R", 0);
     }
 
-    protected IEnumerable<IndexEntry> Enumerate(IndexNode node)
+    protected IEnumerable<IndexEntry> Enumerate(IndexNode node) => Enumerate(node, 0);
+
+    private IEnumerable<IndexEntry> Enumerate(IndexNode node, int depth)
     {
+        CheckDepth(depth);
         foreach (var focus in node.Entries)
         {
             if ((focus.Flags & IndexEntryFlags.Node) != 0)
             {
                 var block = GetSubBlock(focus);
-                foreach (var subEntry in Enumerate(block.Node))
+                foreach (var subEntry in Enumerate(block.Node, depth + 1))
                 {
                     yield return subEntry;
                 }
@@ -423,6 +466,7 @@ internal class Index : IDisposable
 
     private IEnumerable<IndexEntry> FindAllIn(IComparable<byte[]> query, IndexNode node, bool validate, int depth)
     {
+        CheckDepth(depth);
         if (validate)
         {
             ValidateLookupNode(node, depth);
@@ -453,11 +497,6 @@ internal class Index : IDisposable
 
             if (searchChildren && (focus.Flags & IndexEntryFlags.Node) != 0)
             {
-                if (validate)
-                {
-                    ValidateLookupChild(focus.ChildrenVirtualCluster);
-                }
-
                 var block = GetSubBlock(focus);
                 foreach (var entry in FindAllIn(query, block.Node, validate, depth + 1))
                 {
@@ -480,7 +519,7 @@ internal class Index : IDisposable
     private void ValidateLookupNode(IndexNode node, int depth)
     {
         var header = node.Header;
-        if (depth >= 64 || header.OffsetToFirstEntry < IndexHeader.Size ||
+        if (depth >= MaximumDepth || header.OffsetToFirstEntry < IndexHeader.Size ||
             header.OffsetToFirstEntry + (long)node.CalcEntriesSize() != header.TotalSizeOfEntries ||
             header.TotalSizeOfEntries > header.AllocatedSizeOfEntries)
         {
@@ -549,8 +588,9 @@ internal class Index : IDisposable
         }
     }
 
-    private void NodeAsString(TextWriter writer, string prefix, IndexNode node, string id)
+    private void NodeAsString(TextWriter writer, string prefix, IndexNode node, string id, int depth)
     {
+        CheckDepth(depth);
         writer.WriteLine($"{prefix}{id}:");
         foreach (var entry in node.Entries)
         {
@@ -566,7 +606,7 @@ internal class Index : IDisposable
             if ((entry.Flags & IndexEntryFlags.Node) != 0)
             {
                 NodeAsString(writer, $"{prefix}        ", GetSubBlock(entry).Node,
-                    $":i{entry.ChildrenVirtualCluster}");
+                    $":i{entry.ChildrenVirtualCluster}", depth + 1);
             }
         }
     }

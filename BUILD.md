@@ -1,0 +1,69 @@
+# Building and testing DiscUtils
+
+## Prerequisites
+
+Use Git (including Git LFS when applicable), the .NET 10 and 11 SDKs, and PowerShell 7 for the package README check. CI uses Windows 2025 x64, Ubuntu 24.04 x64 and macOS 15 ARM64. See the [Windows/Linux workflow](.github/workflows/build-test.yml) and [macOS workflow](.github/workflows/build-test-macos.yml). The shared [library properties](Library/Directory.Build.props) target .NET Framework 4.6/4.8, .NET Standard 2.0/2.1 and .NET 8–11; individual projects may override these. Legacy runtime tests require an appropriate host/runtime. Native codec dependencies and optional mount integrations have additional platform requirements.
+
+From the repository root:
+
+```sh
+git fetch --tags
+dotnet restore DiscUtils.slnx
+dotnet build DiscUtils.slnx -c Release --no-restore
+pwsh -File tools/Verify-PackageReadmes.ps1
+```
+
+## Tests
+
+After the solution build and package check, CI runs each project against its own assembly in `Tests/Release/<framework>/`. The two registration plugin projects supply test dependencies. `NativeAotSmoke` and `ExFat.Generator` are executables built by the solution.
+
+| Project | Windows | Linux and macOS |
+| --- | --- | --- |
+| LibraryTests, RegistrationTests | net46, net48, net10.0, net11.0 | net10.0, net11.0 |
+| SourceGeneratorTests | net11.0 | net11.0 |
+
+To reproduce a CI framework group after the Release build, use a fresh results directory, for example `pwsh -File tools/Invoke-CiTests.ps1 -Framework net10.0 -ResultsDirectory ./TestResults/local-run`. To verify its summary after running **all** frameworks for the host, pass `-Summary` with the same directory. For portable targeted verification:
+
+```sh
+dotnet test Tests/LibraryTests/LibraryTests.csproj -c Release -f net10.0
+dotnet test Tests/RegistrationTests/RegistrationTests.csproj -c Release -f net10.0
+dotnet test DiscUtils.slnx -c Release -f net11.0
+```
+
+Use a test filter for focused regression work and then run affected broader suites. Exercise equivalent sync/async and other affected implementation paths, including relevant boundary and repeated-state cases; record the actual cases executed and any negative-control results. See [test design](IMPLEMENTATION_GUIDELINES.md#82-test-dimensions-and-state-transitions) and [protocol test guidelines](docs/protocol-implementation-guidelines.md#5-deterministic-protocol-tests). See the workflow for hang diagnostics. Source generator, registration and native AOT behavior require separate attention when changing discovery; see [native AOT format registration](docs/native-aot-format-registration.md). For storage changes, use disposable images and independent fixtures; see [implementation guidelines](IMPLEMENTATION_GUIDELINES.md) and format-specific notes in [docs](docs/).
+
+### GitHub Actions
+
+Both workflows validate PR updates and pushes to `LTRData.DiscUtils-initial`. Use a draft PR for automatic development-branch CI. Validate iteratively on your machine, then push related commits together. A newer revision cancels unfinished validation for the same PR or default branch. Each manual run has its own concurrency group. The tag-triggered package workflow has separate triggers.
+
+Framework steps run sequentially on each runner. Expand the project groups in the failed step or open the job summary for counts and durations. After a successful build, remaining groups and artifact uploads run even when an earlier project fails. Cancellation stops further work. Restore, build and each framework group have 15, 20 and 15 minutes respectively. VSTest allows 300 seconds for testhost connection and requests a mini dump after a five-minute hang. Dump availability depends on the collector, host and remaining job time. Modern runtimes support managed hang collection. On Windows the VSTest collector has a native minidump path for desktop testhosts. [VSTest options](https://learn.microsoft.com/en-us/dotnet/core/tools/dotnet-test-vstest) · [Collector implementation](https://github.com/microsoft/vstest/blob/main/src/Microsoft.TestPlatform.Extensions.BlameDataCollector/HangDumperFactory.cs)
+
+Download `test-results-<OS>-<arch>-<run>-<attempt>` for per-project TRX files (seven days). The diagnostic upload selects VSTest’s collector output and omits the TRX logger’s duplicate `In/` attachment copies. Available sequences, dumps and diagnostic logs are in `test-diagnostics-…` (two days). Manual dispatch can enable detailed VSTest logs. Use public test data only. Logs and memory dumps can contain paths, arguments and test data and are available to repository readers.
+
+Check runner assignment and step timestamps before retrying. A macOS job with no runner and no executed steps provides no test result. Retry only the affected job, at most twice more on the same revision for a confirmed provisioning failure, then report the run URL and remaining gap. Investigate test assertions and testhost failures using the TRX, step log and available diagnostics before retrying.
+
+In **Actions → CI macOS → Run workflow**, select a standard ARM64 (`macos-15`, `macos-26`) or Intel (`macos-15-intel`, `macos-26-intel`) image. Automatic jobs use `macos-15`. Treat each architecture as separate evidence. Manual dispatch becomes available once the workflow definition exists on the default branch.
+
+### External reference fixtures
+
+Large independently generated storage fixtures are maintained separately in [LTRData/Test-Fixtures](https://github.com/LTRData/Test-Fixtures). For the existing NTFS fixture tests, point `DISCUTILS_DATASET` at the directory containing the provider folders (for example `/path/to/Test-Fixtures/dataset`). Check the current test resolver for additional supported forms and provider-specific options. Do not assume CI has this dataset.
+
+Keep reference images read-only; use disposable images for mutation and native checker workloads. Report fixture revision, manifest coverage, actual reference comparisons, missing or excluded images and optional native dependencies. Unconfigured optional fixtures may skip; a configured but invalid dataset or required listed file missing must not silently turn a failed qualification into a pass. Compare portable manifest keys independently of host path separators while keeping original filesystem paths for I/O.
+
+### Baseline and hosted verification
+
+For shared-library or large integration changes, record the baseline revision, preserve individual test outcomes and run affected modern and legacy targets. Verify all relevant target-framework builds; a modern build is not evidence that the desktop or .NET Standard targets compile. On Linux, suitable Mono-based execution may supplement desktop verification; record the actual runtime and selection, and do not claim Windows-native coverage from it. Compare published API metadata and representative precompiled consumers when changing shared APIs.
+
+Distinguish product failures from runner acquisition, approval, testhost startup and dependency failures. A queued or unexecuted job is not a passing test. Inspect actual logs and failed assertions before retrying; do not weaken tests or change target declarations to obtain green CI. Preserve local working files and linked build outputs when redirecting build artifacts or cleaning intermediates.
+
+### Compiler, analyzer and style verification
+
+For code changes, inspect build output for affected library, utility and test projects on the relevant frameworks, not only test pass/fail summaries. Ensure compilation actually occurred; an incremental no-op build is not evidence that changed code is diagnostic-free. Compare baseline and changed builds under equivalent SDK, framework, configuration and analyzer settings when needed, recording diagnostic IDs, locations and causes rather than total counts alone. Fix newly introduced or newly exposed diagnostics attributable to the change (including consumers); report unavoidable residual warnings and pre-existing warnings separately. There is no requirement to clean unrelated historical diagnostics as part of a focused PR.
+
+Follow [.editorconfig](.editorconfig) even for style rules configured as suggestions or silent. Review changed C# code for style and documentation; use a scoped editor/analyzer/formatter check where feasible, not an unrestricted solution-wide rewrite. A clean compiler log is not proof of style compliance or complete documentation: [Directory.Build.props](Directory.Build.props) currently enables XML documentation generation but suppresses CS1591 and CS0649. Preserve existing severity settings unless changing them is explicitly in scope. [LibraryTests.csproj](Tests/LibraryTests/LibraryTests.csproj) enables nullable analysis; verify test fixtures and helpers as well as production code. Do not disable nullable analysis or introduce suppressions merely to hide new warnings. See [code quality requirements](IMPLEMENTATION_GUIDELINES.md#code-style-documentation-and-diagnostic-hygiene).
+
+## Outputs and packages
+
+Build output paths and package generation are defined in the shared MSBuild props/targets, including `LocalNuGetPath` when configured. Release library builds generate packages with the LTRData.DiscUtils prefix. The [publish workflow](.github/workflows/publish-nuget.yml) is the authoritative automation entry point; building packages does not authorize publishing, signing policy changes or release tags.
+
+Report the SDK, OS, configuration, target framework, exact commands and skipped tests. Compilation alone does not demonstrate format interoperability, crash durability or actual mounted behavior.

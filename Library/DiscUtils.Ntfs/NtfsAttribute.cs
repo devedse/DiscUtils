@@ -96,9 +96,12 @@ internal class NtfsAttribute : IDiagnosticTraceable
 
         set
         {
-            if (FirstExtent is NonResidentAttributeRecord firstExtent)
+            foreach (var extent in _extents.Values)
             {
-                firstExtent.CompressionUnitSize = value;
+                if (extent is NonResidentAttributeRecord record)
+                {
+                    record.CompressionUnitSize = value;
+                }
             }
         }
     }
@@ -136,7 +139,10 @@ internal class NtfsAttribute : IDiagnosticTraceable
 
         set
         {
-            _primaryRecord.Flags = value;
+            foreach (var extent in _extents.Values)
+            {
+                extent.Flags = value;
+            }
             RawBuffer = null;
         }
     }
@@ -153,7 +159,6 @@ internal class NtfsAttribute : IDiagnosticTraceable
 
             if (_extents != null)
             {
-                long lastVcn = 0;
                 foreach (var extent in _extents)
                 {
                     if (extent.Value is not NonResidentAttributeRecord nonResident)
@@ -162,10 +167,9 @@ internal class NtfsAttribute : IDiagnosticTraceable
                         return extent.Value;
                     }
 
-                    if (nonResident.LastVcn >= lastVcn)
+                    if (last == null || nonResident.StartVcn > last.StartVcn)
                     {
                         last = extent.Value;
-                        lastVcn = nonResident.LastVcn;
                     }
                 }
             }
@@ -186,6 +190,7 @@ internal class NtfsAttribute : IDiagnosticTraceable
         {
             if (field == null)
             {
+                _file?.State.ThrowIfFaulted();
                 if (_primaryRecord.IsNonResident)
                 {
                     field = new NonResidentAttributeBuffer(_file, this);
@@ -199,8 +204,14 @@ internal class NtfsAttribute : IDiagnosticTraceable
             return field;
         }
 
-        private set;
+        private set
+        {
+            field = value;
+            ++RawBufferGeneration;
+        }
     }
+
+    internal long RawBufferGeneration { get; private set; }
 
     public List<AttributeRecord> Records
     {
@@ -229,7 +240,7 @@ internal class NtfsAttribute : IDiagnosticTraceable
         {
             try
             {
-                using var s = Open(FileAccess.Read);
+                using var s = new BufferStream(GetDataBuffer(), FileAccess.Read);
                 var hex = string.Empty;
                 System.Span<byte> buffer = stackalloc byte[32];
                 var numBytes = s.Read(buffer);
@@ -291,13 +302,12 @@ internal class NtfsAttribute : IDiagnosticTraceable
 
     public bool ReplaceExtent(AttributeReference oldRef, AttributeReference newRef, AttributeRecord record)
     {
-        RawBuffer = null;
-
         if (!_extents.Remove(oldRef))
         {
             return false;
         }
 
+        RawBuffer = null;
         if (oldRef.Equals(Reference) || _extents.Count == 0)
         {
             _primaryRecord = record;
@@ -329,11 +339,12 @@ internal class NtfsAttribute : IDiagnosticTraceable
 
     internal SparseStream Open(FileAccess access)
     {
-        return new BufferStream(GetDataBuffer(), access);
+        return new NtfsStorageStream(_file.State, new BufferStream(GetDataBuffer(), access), Ownership.Dispose);
     }
 
     internal IMappedBuffer GetDataBuffer()
     {
+        _file?.State.ThrowIfFaulted();
         return new NtfsAttributeBuffer(_file, this);
     }
 

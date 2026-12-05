@@ -1,5 +1,6 @@
 bin/
 obj/
+obj
 Build/
 Debug/
 Release/
@@ -386,6 +387,12 @@ artifacts-dotnet-releaser/
 # Verify
 *.received.*
 *#
+
+# Per-TFM build output directories
+/Library/net*/
+/Tests/net*/
+/Utilities/net*/
+/Integrations/net*/
 
 # Build outputs in Library folder
 Library/net*/

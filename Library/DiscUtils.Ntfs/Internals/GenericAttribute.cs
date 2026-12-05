@@ -35,6 +35,17 @@ public abstract class GenericAttribute : IAttributeLocator
     private readonly INtfsContext _context;
     private readonly AttributeRecord _record;
 
+    private bool _detached;
+
+    private AttributeRecord Record
+    {
+        get
+        {
+            _context.State.ThrowIfFaulted();
+            return _record;
+        }
+    }
+
     internal GenericAttribute(INtfsContext context, AttributeRecord record)
     {
         _context = context;
@@ -44,55 +55,57 @@ public abstract class GenericAttribute : IAttributeLocator
     /// <summary>
     /// Gets the type of the attribute.
     /// </summary>
-    public AttributeType AttributeType => _record.AttributeType;
+    public AttributeType AttributeType => Record.AttributeType;
 
     /// <summary>
-    /// Gets a buffer that can access the content of the attribute.
+    /// Gets the record content. Attributes inspected on extension or unused records expose read-only content.
     /// </summary>
     public IBuffer Content
     {
         get
         {
-            var rawBuffer = _record.GetReadOnlyDataBuffer(_context);
-            return new SubBuffer(rawBuffer, 0, _record.DataLength);
+            var rawBuffer = Record.GetInspectionBuffer(_context, _detached);
+            return new NtfsGuardedBuffer(_context.State, new SubBuffer(rawBuffer, 0, _record.DataLength));
         }
     }
 
     /// <summary>
     /// Gets the amount of valid data in the attribute's content.
     /// </summary>
-    public long ContentLength => _record.DataLength;
+    public long ContentLength => Record.DataLength;
 
     /// <summary>
     /// Gets the flags indicating how the content of the attribute is stored.
     /// </summary>
-    public AttributeFlags Flags => _record.Flags;
+    public AttributeFlags Flags => Record.Flags;
 
     /// <summary>
     /// Gets the unique id of the attribute.
     /// </summary>
-    public ushort Identifier => _record.AttributeId;
+    public ushort Identifier => Record.AttributeId;
 
     /// <summary>
     /// Gets a value indicating whether the attribute content is stored in the MFT record itself.
     /// </summary>
-    public bool IsResident => !_record.IsNonResident;
+    public bool IsResident => !Record.IsNonResident;
 
     /// <summary>
     /// Gets the name of the attribute (if any).
     /// </summary>
-    public string Name => _record.Name;
+    public string Name => Record.Name;
 
-    public long FirstFileCluster => _record.StartVcn;
+    public long FirstFileCluster => Record.StartVcn;
 
-    internal static GenericAttribute FromAttributeRecord(INtfsContext context, AttributeRecord record)
+    internal static GenericAttribute FromAttributeRecord(INtfsContext context, AttributeRecord record, bool detached = false)
     {
-        return record.AttributeType switch
+        GenericAttribute attribute = record.AttributeType switch
         {
             AttributeType.AttributeList => new AttributeListAttribute(context, record),
             AttributeType.FileName => new FileNameAttribute(context, record),
             AttributeType.StandardInformation => new StandardInformationAttribute(context, record),
             _ => new UnknownAttribute(context, record),
         };
+        attribute._detached = detached;
+        return attribute;
     }
 }

@@ -355,10 +355,7 @@ public sealed class NtfsFileSystemChecker : DiscFileSystemChecker
 
             if ((entry.Flags & IndexEntryFlags.Node) != 0)
             {
-                var bitmapIdx = entry.ChildrenVirtualCluster /
-                                 MathUtilities.Ceil(root.IndexAllocationSize,
-                                     _context.BiosParameterBlock.SectorsPerCluster *
-                                     _context.BiosParameterBlock.BytesPerSector);
+                var bitmapIdx = root.GetBlockIndex(entry.ChildrenVirtualCluster);
                 if (!bitmap.IsPresent(bitmapIdx))
                 {
                     ReportError("Index entry {0} is non-leaf, but child vcn {1} is not in bitmap at index {2}",
@@ -520,6 +517,12 @@ public sealed class NtfsFileSystemChecker : DiscFileSystemChecker
             try
             {
                 var ar = AttributeRecord.FromBytes(genericRecord.Content.AsSpan(pos), out attrLen);
+                if (attrLen <= 0)
+                {
+                    ReportError("Attribute has no length at pos={0}", pos);
+                    return false;
+                }
+
                 if (attrLen != ar.Size)
                 {
                     ReportError("Attribute size is different to calculated size.  AttrId={0}", ar.AttributeId);

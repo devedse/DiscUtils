@@ -33,11 +33,26 @@ public sealed class MasterFileTableEntry
 {
     private readonly INtfsContext _context;
     private readonly FileRecord _fileRecord;
+    private readonly FileRecordReference _reference;
+
+    private FileRecord Record
+    {
+        get
+        {
+            _context.State.ThrowIfFaulted();
+            if (_fileRecord.Reference != _reference)
+            {
+                throw new IOException("The inspected FILE record has changed identity");
+            }
+            return _fileRecord;
+        }
+    }
 
     internal MasterFileTableEntry(INtfsContext context, FileRecord fileRecord)
     {
         _context = context;
         _fileRecord = fileRecord;
+        _reference = fileRecord.Reference;
     }
 
     /// <summary>
@@ -47,17 +62,17 @@ public sealed class MasterFileTableEntry
     /// All entries that form part of the same file have the same value for
     /// this property.
     /// </remarks>
-    public MasterFileTableReference BaseRecordReference => new(_fileRecord.BaseFile);
+    public MasterFileTableReference BaseRecordReference => new(Record.BaseFile);
 
     /// <summary>
     /// Gets the flags indicating the nature of the entry.
     /// </summary>
-    public MasterFileTableEntryFlags Flags => (MasterFileTableEntryFlags)_fileRecord.Flags;
+    public MasterFileTableEntryFlags Flags => (MasterFileTableEntryFlags)Record.Flags;
 
     /// <summary>
     /// Gets the number of hard links referencing this file.
     /// </summary>
-    public int HardLinkCount => _fileRecord.HardLinkCount;
+    public int HardLinkCount => Record.HardLinkCount;
 
     /// <summary>
     /// Gets the index of this entry in the Master File Table.
@@ -70,12 +85,12 @@ public sealed class MasterFileTableEntry
     /// <remarks>
     /// The NTFS log file provides journalling, preventing meta-data corruption in the event of a system crash.
     /// </remarks>
-    public long LogFileSequenceNumber => (long)_fileRecord.LogFileSequenceNumber;
+    public long LogFileSequenceNumber => (long)Record.LogFileSequenceNumber;
 
     /// <summary>
     /// Gets the next attribute identity that will be allocated.
     /// </summary>
-    public int NextAttributeId => _fileRecord.NextAttributeId;
+    public int NextAttributeId => Record.NextAttributeId;
 
     /// <summary>
     /// Gets the index of this entry in the Master File Table (as stored in the entry itself).
@@ -83,7 +98,7 @@ public sealed class MasterFileTableEntry
     /// <remarks>
     /// Note - older versions of Windows did not store this value, so it may be Zero.
     /// </remarks>
-    public long SelfIndex => _fileRecord.MasterFileTableIndex;
+    public long SelfIndex => Record.MasterFileTableIndex;
 
     /// <summary>
     /// Gets the revision number of the entry.
@@ -91,24 +106,24 @@ public sealed class MasterFileTableEntry
     /// <remarks>
     /// Each time an entry is allocated or de-allocated, this number is incremented by one.
     /// </remarks>
-    public int SequenceNumber => _fileRecord.SequenceNumber;
+    public int SequenceNumber => Record.SequenceNumber;
 
     /// <summary>
     /// Gets the attributes contained in this entry.
     /// </summary>
     public ICollection<GenericAttribute> Attributes =>
-        _fileRecord.Attributes
-            .ConvertAll(attr => GenericAttribute.FromAttributeRecord(_context, attr))
+        Record.Attributes
+            .ConvertAll(attr => GenericAttribute.FromAttributeRecord(_context, attr, IsDetached))
             .AsReadOnly();
 
-    public bool HasAttributes() => _fileRecord.Attributes.Count > 0;
+    public bool HasAttributes() => Record.Attributes.Count > 0;
 
     public bool HasAttributes(AttributeType type) =>
-        _fileRecord.Attributes.FindIndex(attr => attr.AttributeType == type) >= 0;
+        Record.Attributes.FindIndex(attr => attr.AttributeType == type) >= 0;
 
     public IEnumerable<GenericAttribute> EnumerateAttributes(params AttributeType[] types)
     {
-        foreach (var attr in _fileRecord.Attributes)
+        foreach (var attr in Record.Attributes)
         {
             if (System.Array.Exists(types, t => t == attr.AttributeType))
             {
@@ -116,15 +131,16 @@ public sealed class MasterFileTableEntry
 
                 try
                 {
-                    attribute = GenericAttribute.FromAttributeRecord(_context, attr);
+                    attribute = GenericAttribute.FromAttributeRecord(_context, attr, IsDetached);
                 }
-                catch
+                catch when (!_context.State.IsFaulted)
                 {
                 }
 
                 if (attribute != null)
                 {
                     yield return attribute;
+                    _context.State.ThrowIfFaulted();
                 }
             }
         }
@@ -132,7 +148,7 @@ public sealed class MasterFileTableEntry
 
     public IEnumerable<GenericAttribute> EnumerateAttributes(AttributeType type)
     {
-        foreach (var attr in _fileRecord.Attributes)
+        foreach (var attr in Record.Attributes)
         {
             if (type == attr.AttributeType)
             {
@@ -140,27 +156,37 @@ public sealed class MasterFileTableEntry
 
                 try
                 {
-                    attribute = GenericAttribute.FromAttributeRecord(_context, attr);
+                    attribute = GenericAttribute.FromAttributeRecord(_context, attr, IsDetached);
                 }
-                catch
+                catch when (!_context.State.IsFaulted)
                 {
                 }
 
                 if (attribute != null)
                 {
                     yield return attribute;
+                    _context.State.ThrowIfFaulted();
                 }
             }
         }
     }
 
     /// <summary>
-    /// Opens an attribute as stream
+    /// Opens an attribute stream for the specified access. Extension and unused records permit read access only.
     /// </summary>
     /// <param name="attr">Attribute to open</param>
-    /// <param name="access">Access</param>
+    /// <param name="access">The requested stream access.</param>
+    /// <returns>The attribute stream, or null if the allocated file has no directory entry.</returns>
     public SparseStream Open(IAttributeLocator attr, FileAccess access)
     {
+        if (IsDetached)
+        {
+            if (access != FileAccess.Read)
+            {
+                throw new IOException("Detached MFT record streams are read-only");
+            }
+            return new BufferStream(GetRawBuffer(attr), FileAccess.Read);
+        }
         var directoryEntry = File.DirectoryEntry;
 
         if (directoryEntry is null)
@@ -172,18 +198,54 @@ public sealed class MasterFileTableEntry
     }
 
     public IEnumerable<Range<long, long>> GetClusters(IAttributeLocator attr) =>
-        File.GetClusters(attr.Identifier, attr.AttributeType);
+        _context.State.GuardEnumeration(File.GetClusters(attr.Identifier, attr.AttributeType));
 
     public IEnumerable<CookedDataRuns> GetCookedDataRuns(IAttributeLocator attr) =>
-        File.GetCookedDataRuns(attr.Identifier, attr.AttributeType);
+        _context.State.GuardEnumeration(File.GetCookedDataRuns(attr.Identifier, attr.AttributeType));
 
     public long? GetInitializedDataSize(IAttributeLocator attr) =>
         File.GetInitializedDataSize(attr.Identifier, attr.AttributeType);
 
-    public IBuffer GetRawBuffer(IAttributeLocator attr) =>
-        File.GetRawBuffer(attr.Identifier, attr.AttributeType);
+    /// <summary>
+    /// Gets the attribute buffer from the owning file, or a read-only record view for an extension or unused slot.
+    /// </summary>
+    /// <param name="attr">The attribute locator from this entry.</param>
+    /// <returns>The selected attribute buffer.</returns>
+    /// <remarks>After conversion or extent replacement, reacquire the locator and buffer from the current file.
+    /// After deletion or slot reuse, acquire a new entry and verify its identity first.</remarks>
+    public IBuffer GetRawBuffer(IAttributeLocator attr)
+    {
+        if (!IsDetached)
+        {
+            return File.GetRawBuffer(attr.Identifier, attr.AttributeType);
+        }
+        var record = Record.GetAttribute(attr.Identifier);
+        if (record == null || record.AttributeType != attr.AttributeType)
+        {
+            throw new FileNotFoundException();
+        }
+        return record.GetInspectionBuffer(_context, detached: true);
+    }
 
-    internal File File { get => field ??= new File(_context, _fileRecord); private set; }
+    private bool IsDetached => Record.BaseFile.Value != 0 || (Record.Flags & FileRecordFlags.InUse) == 0;
+
+    internal File File
+    {
+        get
+        {
+            if (!IsDetached)
+            {
+                var current = _context.GetFileByRef(_reference);
+                if (current == null || current.MftReference != _reference)
+                {
+                    throw new IOException("The inspected file is no longer available");
+                }
+                return current;
+            }
+
+            return field ??= new File(_context, _fileRecord);
+        }
+    }
 
     public AttributeFlags GetAttributeFlags(IAttributeLocator attr)
     {

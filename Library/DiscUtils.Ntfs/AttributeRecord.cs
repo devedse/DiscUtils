@@ -37,6 +37,8 @@ internal abstract class AttributeRecord : IComparable<AttributeRecord>
     protected byte _nonResidentFlag;
     protected AttributeType _type;
 
+    internal bool Retired { get; set; }
+
     public AttributeRecord() { }
 
     public AttributeRecord(AttributeType type, string name, ushort id, AttributeFlags flags)
@@ -92,7 +94,7 @@ internal abstract class AttributeRecord : IComparable<AttributeRecord>
         return _attributeId - other._attributeId;
     }
 
-    public static AttributeRecord FromBytes(ReadOnlySpan<byte> buffer, out int length)
+    public static AttributeRecord FromBytes(ReadOnlySpan<byte> buffer, out int length, NtfsMountState state = null)
     {
         if (EndianUtilities.ToUInt32LittleEndian(buffer) == 0xFFFFFFFF)
         {
@@ -100,12 +102,17 @@ internal abstract class AttributeRecord : IComparable<AttributeRecord>
             return null;
         }
 
+        if (buffer.Length < 0x10)
+        {
+            throw new IOException("Incomplete attribute record header");
+        }
+
         if (buffer[0x08] != 0x00)
         {
             return new NonResidentAttributeRecord(buffer, out length);
         }
 
-        return new ResidentAttributeRecord(buffer, out length);
+        return new ResidentAttributeRecord(buffer, out length, state);
     }
 
     public static int CompareStartVcns(AttributeRecord x, AttributeRecord y)
@@ -129,6 +136,15 @@ internal abstract class AttributeRecord : IComparable<AttributeRecord>
 
     public abstract IBuffer GetReadOnlyDataBuffer(INtfsContext context);
 
+    internal IBuffer GetInspectionBuffer(INtfsContext context, bool detached)
+    {
+        var buffer = GetReadOnlyDataBuffer(context);
+        // Resident record storage also serves the owning file and can accept writes in memory.
+        return detached && !IsNonResident
+            ? new StreamBuffer(new BufferStream(buffer, FileAccess.Read), Ownership.Dispose)
+            : buffer;
+    }
+
     public abstract int Write(Span<byte> buffer);
 
     public virtual void Dump(TextWriter writer, string indent)
@@ -146,6 +162,12 @@ internal abstract class AttributeRecord : IComparable<AttributeRecord>
         _type = (AttributeType)EndianUtilities.ToUInt32LittleEndian(buffer[..]);
         length = EndianUtilities.ToInt32LittleEndian(buffer[0x04..]);
 
+        // A length of zero would keep a walk over the record on this attribute for ever.
+        if (length < 0x18 || length > buffer.Length)
+        {
+            throw new IOException("Corrupt attribute, invalid record length");
+        }
+
         _nonResidentFlag = buffer[0x08];
         var nameLength = buffer[0x09];
         var nameOffset = EndianUtilities.ToUInt16LittleEndian(buffer[0x0A..]);
@@ -154,7 +176,7 @@ internal abstract class AttributeRecord : IComparable<AttributeRecord>
 
         if (nameLength != 0x00)
         {
-            if (nameLength + nameOffset > length)
+            if (nameOffset + (nameLength * 2) > length)
             {
                 throw new IOException("Corrupt attribute, name outside of attribute");
             }
