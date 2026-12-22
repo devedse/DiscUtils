@@ -23,6 +23,7 @@
 using DiscUtils.Compression;
 using DiscUtils.Streams;
 using LTRData.Extensions.Buffers;
+using LTRData.Extensions.Compatibility;
 using System;
 using System.Buffers;
 using System.Collections.Generic;
@@ -57,7 +58,6 @@ internal class FileResourceStream : SparseStream.ReadOnlySparseStream
     {
         _baseStream = baseStream;
         _header = header;
-        _blockDecompressor = GetDecompressor(fileFlags);
         _chunkSize = chunkSize;
 
         if (baseStream.Length > uint.MaxValue)
@@ -81,6 +81,9 @@ internal class FileResourceStream : SparseStream.ReadOnlySparseStream
         _offsetDelta = _baseStream.Position;
 
         _currentChunk = -1;
+
+        // Finish reading resource metadata before acquiring the decoder's pooled workspace.
+        _blockDecompressor = GetDecompressor(fileFlags);
     }
 
     private static IBlockDecompressor? GetDecompressor(FileFlags flags)
@@ -138,14 +141,7 @@ internal class FileResourceStream : SparseStream.ReadOnlySparseStream
 
     public override int Read(byte[] buffer, int offset, int count)
     {
-#if NET7_0_OR_GREATER
         ObjectDisposedException.ThrowIf(IsDisposed, this);
-#else
-        if (IsDisposed)
-        {
-            throw new ObjectDisposedException(nameof(FileResourceStream));
-        }
-#endif
 
         if (_position >= Length)
         {
@@ -185,14 +181,7 @@ internal class FileResourceStream : SparseStream.ReadOnlySparseStream
 
     public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken)
     {
-#if NET7_0_OR_GREATER
         ObjectDisposedException.ThrowIf(IsDisposed, this);
-#else
-        if (IsDisposed)
-        {
-            throw new ObjectDisposedException(nameof(FileResourceStream));
-        }
-#endif
 
         if (_position >= Length)
         {
@@ -232,14 +221,7 @@ internal class FileResourceStream : SparseStream.ReadOnlySparseStream
 
     public override int Read(Span<byte> buffer)
     {
-#if NET7_0_OR_GREATER
         ObjectDisposedException.ThrowIf(IsDisposed, this);
-#else
-        if (IsDisposed)
-        {
-            throw new ObjectDisposedException(nameof(FileResourceStream));
-        }
-#endif
 
         if (_position >= Length)
         {

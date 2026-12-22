@@ -22,6 +22,7 @@
 
 using DiscUtils.Streams.Compatibility;
 using LTRData.Extensions.Buffers;
+using LTRData.Extensions.Compatibility;
 using System;
 using System.Buffers;
 using System.Collections.Generic;
@@ -38,8 +39,17 @@ namespace DiscUtils.Streams;
 /// aren't stored.  The unstored parts are implicitly zero-byte ranges.</remarks>
 public abstract class SparseStream : CompatibilityStream
 {
+    /// <summary>
+    /// Occurs when disposal of a supporting stream starts, while the stream can still be used.
+    /// </summary>
+    /// <remarks>Raised at most once, even if the stream is disposed repeatedly. Only the wrappers returned by
+    /// <see cref="FromStream(Stream, Ownership)"/>, its overload and <see cref="ReadOnly"/> raise this event.</remarks>
     public event EventHandler? Disposing;
 
+    /// <summary>
+    /// Occurs when the first attempt to dispose a supporting stream ends, whether or not it succeeded.
+    /// </summary>
+    /// <remarks>Raised at most once, by the same streams as <see cref="Disposing"/>.</remarks>
     public event EventHandler? Disposed;
 
     /// <summary>
@@ -53,7 +63,7 @@ public abstract class SparseStream : CompatibilityStream
     /// </summary>
     /// <param name="flushToDisk">Whether to request a disk flush from supporting backing streams.</param>
     /// <remarks>
-    /// The default implementation calls <see cref="Flush()"/>. A stream without a stronger flush
+    /// The default implementation calls <see cref="Flush"/>. A stream without a stronger flush
     /// contract cannot guarantee that its data has reached durable storage.
     /// </remarks>
     public virtual void Flush(bool flushToDisk) => Flush();
@@ -79,11 +89,11 @@ public abstract class SparseStream : CompatibilityStream
     /// Converts any stream into a sparse stream.
     /// </summary>
     /// <param name="stream">The stream to convert.</param>
-    /// <param name="takeOwnership"><c>true</c> to have the new stream dispose the wrapped
-    /// stream when it is disposed.</param>
+    /// <param name="takeOwnership">Use <see cref="Ownership.Dispose"/> to close the underlying stream
+    /// when the wrapper is disposed. Otherwise a writable stream is flushed and left open.</param>
     /// <returns>A sparse stream.</returns>
-    /// <remarks>The returned stream has the entire wrapped stream as a
-    /// single extent.</remarks>
+    /// <remarks>Creates a separate wrapper even for a sparse input. It delegates extent reporting
+    /// to a <see cref="SparseStream"/> and reports one extent covering the current length otherwise.</remarks>
     public static SparseStream FromStream(Stream stream, Ownership takeOwnership)
     {
         return new SparseWrapperStream(stream, takeOwnership, extents: null);
@@ -93,12 +103,11 @@ public abstract class SparseStream : CompatibilityStream
     /// Converts any stream into a sparse stream.
     /// </summary>
     /// <param name="stream">The stream to convert.</param>
-    /// <param name="takeOwnership"><c>true</c> to have the new stream dispose the wrapped
-    /// stream when it is disposed.</param>
+    /// <param name="takeOwnership">Use <see cref="Ownership.Dispose"/> to close the underlying stream
+    /// when the wrapper is disposed. Otherwise a writable stream is flushed and left open.</param>
     /// <param name="extents">The set of extents actually stored in <c>stream</c>.</param>
     /// <returns>A sparse stream.</returns>
-    /// <remarks>The returned stream has the entire wrapped stream as a
-    /// single extent.</remarks>
+    /// <remarks>The wrapper reports the supplied extents and rejects writes through the view.</remarks>
     public static SparseStream FromStream(Stream stream, Ownership takeOwnership, IEnumerable<StreamExtent> extents)
     {
         return new SparseWrapperStream(stream, takeOwnership, extents);
@@ -175,10 +184,7 @@ public abstract class SparseStream : CompatibilityStream
     /// </remarks>
     public virtual void Clear(int count)
     {
-        if (count < 0)
-        {
-            throw new ArgumentOutOfRangeException(nameof(count));
-        }
+        ArgumentOutOfRangeException.ThrowIfNegative(count);
 
         byte[]? array = null;
 
@@ -216,10 +222,7 @@ public abstract class SparseStream : CompatibilityStream
     /// </remarks>
     public virtual async ValueTask ClearAsync(int count, CancellationToken cancellationToken)
     {
-        if (count < 0)
-        {
-            throw new ArgumentOutOfRangeException(nameof(count));
-        }
+        ArgumentOutOfRangeException.ThrowIfNegative(count);
 
         cancellationToken.ThrowIfCancellationRequested();
         if (count == 0)
@@ -284,6 +287,7 @@ public abstract class SparseStream : CompatibilityStream
     {
         private readonly Ownership _ownsWrapped;
         private SparseStream _wrapped;
+        private bool _disposeStarted;
 
         public SparseReadOnlyWrapperStream(SparseStream wrapped, Ownership ownsWrapped)
         {
@@ -395,21 +399,22 @@ public abstract class SparseStream : CompatibilityStream
 
         private void CheckDisposed()
         {
-#if NET7_0_OR_GREATER
             ObjectDisposedException.ThrowIf(_wrapped is null, this);
-#else
-            if (_wrapped is null)
-            {
-                throw new ObjectDisposedException(nameof(SparseWrapperStream));
-            }
-#endif
         }
 
         protected override void Dispose(bool disposing)
         {
+            // Handlers may use this stream, so they only run for the first call. Cleanup depends on
+            // _wrapped instead, which lets a later call retry after the wrapped stream has failed.
+            var raiseEvents = !_disposeStarted;
+            _disposeStarted = true;
+
             try
             {
-                Disposing?.Invoke(this, EventArgs.Empty);
+                if (raiseEvents)
+                {
+                    Disposing?.Invoke(this, EventArgs.Empty);
+                }
 
                 if (disposing && _wrapped != null)
                 {
@@ -429,7 +434,7 @@ public abstract class SparseStream : CompatibilityStream
             {
                 base.Dispose(disposing);
 
-                if (disposing)
+                if (disposing && raiseEvents)
                 {
                     Disposed?.Invoke(this, EventArgs.Empty);
                 }
@@ -442,16 +447,12 @@ public abstract class SparseStream : CompatibilityStream
         private readonly List<StreamExtent>? _extents;
         private readonly Ownership _ownsWrapped;
         private Stream _wrapped;
+        private bool _disposeStarted;
 
         public SparseWrapperStream(Stream wrapped, Ownership ownsWrapped, IEnumerable<StreamExtent>? extents)
         {
-#if NET6_0_OR_GREATER
             ArgumentNullException.ThrowIfNull(wrapped);
             _wrapped = wrapped;
-#else
-            _wrapped = wrapped
-                ?? throw new ArgumentNullException(nameof(wrapped));
-#endif
 
             _ownsWrapped = ownsWrapped;
 
@@ -643,21 +644,22 @@ public abstract class SparseStream : CompatibilityStream
 
         private void CheckDisposed()
         {
-#if NET7_0_OR_GREATER
             ObjectDisposedException.ThrowIf(_wrapped is null, this);
-#else
-            if (_wrapped is null)
-            {
-                throw new ObjectDisposedException(nameof(SparseWrapperStream));
-            }
-#endif
         }
 
         protected override void Dispose(bool disposing)
         {
+            // Handlers may use this stream, so they only run for the first call. Cleanup depends on
+            // _wrapped instead, which lets a later call retry after the wrapped stream has failed.
+            var raiseEvents = !_disposeStarted;
+            _disposeStarted = true;
+
             try
             {
-                Disposing?.Invoke(this, EventArgs.Empty);
+                if (raiseEvents)
+                {
+                    Disposing?.Invoke(this, EventArgs.Empty);
+                }
 
                 if (disposing && _wrapped != null)
                 {
@@ -677,7 +679,7 @@ public abstract class SparseStream : CompatibilityStream
             {
                 base.Dispose(disposing);
 
-                if (disposing)
+                if (disposing && raiseEvents)
                 {
                     Disposed?.Invoke(this, EventArgs.Empty);
                 }

@@ -34,6 +34,47 @@ namespace LibraryTests.Fat;
 public class FatFileSystemTest
 {
     [Fact]
+    public void LogicalExtentFollowsGrowthTruncationAndReopen()
+    {
+        using var image = new MemoryStream();
+        using var fs = FatFileSystem.FormatFloppy(image, FloppyDiskType.HighDensity, "KBFLOPPY   ");
+        using (var file = fs.OpenFile("DATA.BIN", FileMode.Create, FileAccess.ReadWrite))
+        {
+            Assert.Equal(new StreamExtent(0, 0), Assert.Single(file.Extents));
+            file.WriteByte(42);
+            file.SetLength(1025);
+            var extended = file.Extents;
+            file.SetLength(1);
+            Assert.Equal(new StreamExtent(0, 1025), Assert.Single(extended));
+            Assert.Equal(new StreamExtent(0, 1), Assert.Single(file.Extents));
+            Assert.Empty(file.GetExtentsInRange(1, 1));
+        }
+
+        using var reopened = fs.OpenFile("DATA.BIN", FileMode.Open, FileAccess.Read);
+        Assert.Equal(new StreamExtent(0, 1), Assert.Single(reopened.Extents));
+        Assert.Equal(42, reopened.ReadByte());
+        Assert.Equal(-1, reopened.ReadByte());
+    }
+
+    [Fact]
+    public void MoveDirectoryChecksTheDestinationBeforeChangingTheSource()
+    {
+        using var image = new MemoryStream();
+        using var fs = FatFileSystem.FormatFloppy(image, FloppyDiskType.HighDensity, "KBFLOPPY   ");
+        fs.CreateDirectory("SOURCE");
+
+        // Test a null destination as well as an empty or whitespace-only name.
+        Assert.Throws<ArgumentNullException>("destinationDirectoryName", () => fs.MoveDirectory("SOURCE", null!));
+        Assert.Throws<ArgumentException>("destinationDirectoryName", () => fs.MoveDirectory("SOURCE", ""));
+        Assert.Throws<ArgumentException>("destinationDirectoryName", () => fs.MoveDirectory("SOURCE", "  "));
+        Assert.True(fs.DirectoryExists("SOURCE"));
+
+        fs.MoveDirectory("SOURCE", "TARGET");
+        Assert.True(fs.DirectoryExists("TARGET"));
+        Assert.False(fs.DirectoryExists("SOURCE"));
+    }
+
+    [Fact]
     public void FormatFloppy()
     {
         var ms = new MemoryStream();

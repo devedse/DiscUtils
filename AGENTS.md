@@ -2,9 +2,17 @@
 
 This repository is the LTRData fork of DiscUtils. Read [ARCHITECTURE.md](ARCHITECTURE.md) for the repository map, [BUILD.md](BUILD.md) for verification commands and [CONTRIBUTING.md](CONTRIBUTING.md) for contribution expectations.
 
-For new or substantially extended filesystem and virtual disk format implementations, read [IMPLEMENTATION_GUIDELINES.md](IMPLEMENTATION_GUIDELINES.md) before planning or writing code. Use its architecture map, interface checklist, discovery/registration guidance, and test expectations. Inspect the current checkout for exact API signatures and honor existing target frameworks. Do not copy older DiscUtils implementations indiscriminately or introduce parallel shared abstractions without justification.
+For new or substantially extended filesystem and virtual disk format implementations, read [IMPLEMENTATION_GUIDELINES.md](IMPLEMENTATION_GUIDELINES.md) before planning, writing or reviewing code. Use its architecture map, interface checklist, discovery/registration guidance, and test expectations. Inspect the current checkout for exact API signatures and honor existing target frameworks. Do not copy older DiscUtils implementations indiscriminately or introduce parallel shared abstractions without justification.
 
 The shared correctness, testing and review requirements in the implementation guide apply to changes to existing code, including bug fixes, optimizations and refactoring, not just new formats. For protocol and transport changes, also read [docs/protocol-implementation-guidelines.md](docs/protocol-implementation-guidelines.md). Apply the relevant requirements proportionately to the change; do not expand unrelated scope merely to satisfy a checklist.
+
+## Pull request reviews
+
+Apply the review procedure below even when the task involves no edits. Before recommending acceptance, compare the full PR with its base, including support code outside the main feature. On follow-up reviews, revisit earlier changes affected by the latest fixes.
+
+- For new or changed helpers, extensions, inline equivalents and framework fallbacks, [search for existing implementations](IMPLEMENTATION_GUIDELINES.md#55-shared-helpers-and-compatibility-code). Include private code and copies introduced in different projects by the same PR.
+- For conditional code, extensions and dependency changes, check what each affected target exposes and which overloads the compiler selects. If the public or protected contract varies by target, follow the [cross-target consumer checks](BUILD.md#cross-target-consumer-checks).
+- Name the closest alternatives, cite the affected code and explain the reason to reuse or retain local code. Give a brief result per affected family even if no issue was found. Separate regressions from existing problems newly exposed by the PR and independent cleanup. Explain the impact on acceptance and state what remains unverified.
 
 ## Correctness and compatibility
 
@@ -25,6 +33,8 @@ The shared correctness, testing and review requirements in the implementation gu
 - Document new or changed public/protected contracts with meaningful XML documentation (or appropriate `<inheritdoc/>`), and document non-obvious internal invariants and test helpers where useful. Existing suppression of missing-documentation warnings does not remove this expectation.
 - Respect the project's nullable context and express real initialization and lifetime invariants, including in test fixtures. Use constructors, initializers or `required` for genuinely mandatory initialization, nullable annotations for genuinely optional values, and appropriate checks or flow annotations. Do not mask warnings with unjustified `null!`, blanket suppression or disabling nullable analysis; do not make public API compatibility changes merely to silence a diagnostic.
 - Build affected production and test projects for relevant target frameworks and review actual compiler/analyzer diagnostics. Introduce no new unexplained warnings attributable to the change, including in unchanged consumers. Distinguish pre-existing warnings from regressions; fix new diagnostics at their cause or explicitly document and justify unavoidable exceptions. See [code quality requirements](IMPLEMENTATION_GUIDELINES.md#code-style-documentation-and-diagnostic-hygiene) and [BUILD.md](BUILD.md#compiler-analyzer-and-style-verification).
+
+- Preserve NativeAOT and trimming compatibility. Investigate new NativeAOT/ILVerify diagnostics rather than suppressing them or changing correct low-level code solely to satisfy the verifier. Consult the [whole-library validation guidance](BUILD.md#whole-library-nativeaot-and-ilverify-validation); distinguish actual invalid IL, valid-but-unverifiable IL and verifier limitations. Existing findings are tracked separately in #121 and #123.
 
 ## Required implementation and review procedure
 
